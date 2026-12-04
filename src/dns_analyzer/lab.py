@@ -2,20 +2,16 @@
 lab.py - Builds and controls the virtual testbed (feature F6 + the network
 control part of F7). Needs root (sudo) because it creates network namespaces.
 
-Topology (every box is a Linux network namespace, links are veth pairs):
+Topology (Linux network namespaces and veth pairs):
 
-   lab-client            lab-router                       lab-resolver
-   10.10.1.10 --eth0--[10.10.1.1  r-client]               10.10.2.53
-                       [10.10.2.1  r-res   ]--eth0------- (BIND: 53/853/443)
-                       [10.10.3.1  br3 (bridge)]
-                              |      |      |
-                           lab-root lab-tld lab-auth
-                          10.10.3.10 .20     .30   (BIND, authoritative)
+  client 10.10.1.10 -- R1 10.10.1.1
+                         |-- resolver 10.10.2.53 (via R1 10.10.2.1)
+                         |-- R1 10.10.4.1/30 -- R2 10.10.4.2/30
+                                                   | 10.10.3.1/24 (br3)
+                                               root .10 / tld .20 / auth .30
 
-* The router namespace has IP forwarding switched on: it is "R1".
-* tc netem is applied to the CLIENT link only (both directions) to emulate
-  the good / moderate / poor networks. The DNS-hierarchy links get a small
-  fixed delay so the resolver is about 5 ms from root/TLD/authoritative.
+Both R1 and R2 forward IPv4 with static routes. tc netem impairs the
+client-facing link; the DNS-server links have a small fixed delay.
 """
 from __future__ import annotations
 
@@ -35,7 +31,7 @@ ZONE_DIR = CONFIG_DIR / "zones"
 CERT_DIR = PROJECT_ROOT / "certs"
 RUN_DIR = Path("/tmp/dnslab")
 
-NAMESPACES = {k: f"lab-{k}" for k in ("client", "router", "resolver", "root", "tld", "auth")}
+NAMESPACES = {k: f"lab-{k}" for k in ("client", "router", "router2", "resolver", "root", "tld", "auth")}
 RESOLVER_IP = "10.10.2.53"
 ROOT_IP = "10.10.3.10"
 DNS_PREFIX = "10.10.3."
@@ -150,7 +146,8 @@ def up(verbose: bool = True) -> None:
     for name in NAMESPACES.values():
         _run(["ip", "netns", "add", name])
         _run(["ip", "-n", name, "link", "set", "lo", "up"])
-    _run(in_ns("router", ["sysctl", "-qw", "net.ipv4.ip_forward=1"]))
+    for router in ("router", "router2"):
+        _run(in_ns(router, ["sysctl", "-qw", "net.ipv4.ip_forward=1"]))
 
     log("[lab] wiring links and addresses ...")
     # client <-> router (10.10.1.0/24) and resolver <-> router (10.10.2.0/24)
@@ -163,15 +160,26 @@ def up(verbose: bool = True) -> None:
         ip("addr", "add", f"{node_ip}/24", "dev", "eth0", ns=node)
         ip("link", "set", "eth0", "up", ns=node)
         ip("route", "add", "default", "via", rt_ip, ns=node)
-    # DNS servers share subnet 3 through a bridge ("switch") inside the router
-    ip("link", "add", "br3", "type", "bridge", ns="router")
-    ip("addr", "add", "10.10.3.1/24", "dev", "br3", ns="router")
-    ip("link", "set", "br3", "up", ns="router")
+    # Routed transit link: R1 <-> R2, separate from the three original LANs.
+    ip("link", "add", "r-transit", "netns", NAMESPACES["router"],
+       "type", "veth", "peer", "name", "r-transit", "netns", NAMESPACES["router2"])
+    for router, address in (("router", "10.10.4.1/30"), ("router2", "10.10.4.2/30")):
+        ip("addr", "add", address, "dev", "r-transit", ns=router)
+        ip("link", "set", "r-transit", "up", ns=router)
+    # Static routes make the DNS hierarchy reachable across both routers.
+    ip("route", "add", "10.10.3.0/24", "via", "10.10.4.2", ns="router")
+    ip("route", "add", "10.10.1.0/24", "via", "10.10.4.1", ns="router2")
+    ip("route", "add", "10.10.2.0/24", "via", "10.10.4.1", ns="router2")
+
+    # DNS servers share subnet 3 through an L2 bridge on R2.
+    ip("link", "add", "br3", "type", "bridge", ns="router2")
+    ip("addr", "add", "10.10.3.1/24", "dev", "br3", ns="router2")
+    ip("link", "set", "br3", "up", ns="router2")
     for node, (node_ip, port, _conf) in DNS_NODES.items():
-        ip("link", "add", port, "netns", NAMESPACES["router"], "type", "veth",
+        ip("link", "add", port, "netns", NAMESPACES["router2"], "type", "veth",
            "peer", "name", "eth0", "netns", NAMESPACES[node])
-        ip("link", "set", port, "master", "br3", ns="router")
-        ip("link", "set", port, "up", ns="router")
+        ip("link", "set", port, "master", "br3", ns="router2")
+        ip("link", "set", port, "up", ns="router2")
         ip("addr", "add", f"{node_ip}/24", "dev", "eth0", ns=node)
         ip("link", "set", "eth0", "up", ns=node)
         ip("route", "add", "default", "via", "10.10.3.1", ns=node)
@@ -184,7 +192,7 @@ def up(verbose: bool = True) -> None:
         set_infrastructure_delay(INFRA_DELAY_MS)
     except LabError as exc:
         log(f"[lab] WARNING: could not set infrastructure delay ({exc}); continuing without it")
-    log("[lab] ready. Client namespace: lab-client (10.10.1.10), resolver 10.10.2.53")
+    log("[lab] ready. R1=lab-router, R2=lab-router2; client 10.10.1.10, resolver 10.10.2.53")
 
 
 def _render(template: Path, target: Path, rundir: Path) -> None:
@@ -310,7 +318,7 @@ def set_infrastructure_delay(rtt_ms: float) -> None:
     """~5 ms round trip between the resolver and the DNS hierarchy (subnet 3 links)."""
     for node, (_ip, port, _c) in DNS_NODES.items():
         _netem(node, "eth0", rtt_ms / 4, 0)
-        _netem("router", port, rtt_ms / 4, 0)
+        _netem("router2", port, rtt_ms / 4, 0)
 
 
 # ------------------------------------------------------------- resolver ctl --
